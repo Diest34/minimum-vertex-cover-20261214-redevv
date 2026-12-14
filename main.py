@@ -1,33 +1,42 @@
 #!/usr/bin/env python3
 """Exact minimum vertex cover sizes for a batch of undirected graphs.
 
-Reads one batch file from /input/<id>.in and writes one integer per graph
-(the size of a minimum vertex cover) to /output/<id>.out.  If there is no
-/input directory (local use), the batch is read from stdin and the answers
-are written to stdout.
+Contract
+--------
+Grading mode: every file /input/<id>.in holds one batch and the answers
+(one integer per graph: the size of a minimum vertex cover) go to
+/output/<id>.out.  Local mode (no /input directory): the batch is read
+from stdin and the answers are written to stdout.
 
-Input format: line 1 is T (1..64).  Each graph starts with "N M"
-(1 <= N <= 40) followed by M lines "u v" describing undirected edges.
+Batch format: the first integer is T (1..64), the number of graphs.
+Each graph then starts with "N M" (1 <= N <= 40) followed by M lines
+"u v" describing undirected edges.
 
-Method
-------
+Approach
+--------
 A minimum vertex cover is the complement of a maximum independent set
 (MIS), so the solver computes the MIS size and answers N - MIS.
 
-1. Kernelisation: a vertex of degree 0 or 1 can always be taken into some
-   maximum independent set (for a leaf, swap its neighbour out if needed).
-   Such vertices are taken greedily with a queue, removing each taken
-   vertex and its neighbour, until every remaining vertex has degree >= 2
-   in the remaining graph (the "core").  This collapses trees, paths and
-   other sparse structure almost entirely.
-2. The core is solved exactly as a maximum clique problem on the
-   complement graph (a clique there is an independent set here) with a
-   Tomita-style branch and bound: candidates are kept as Python-int
-   bitmasks, each node greedily colours the candidate set, and the colour
-   numbers bound how much the current clique can still grow, pruning any
-   branch that cannot beat the best independent set found so far.
+Phase 1, kernelisation.  A vertex of degree 0 or 1 can always belong to
+some maximum independent set (for a leaf, swap its neighbour out if the
+neighbour was taken instead).  Such vertices are taken greedily from a
+work stack; taking one removes it and its neighbour from the graph.
+When no vertex of degree <= 1 remains, what is left is the "core",
+where every vertex has degree at least 2.  Trees, paths and other
+sparse structure collapse almost entirely in this phase.
 
-Python 3 standard library only, no network, deterministic output.
+Phase 2, exact search on the core.  An independent set in the original
+graph is a clique in the complement graph, so the core is solved as a
+maximum clique problem with a Tomita-style branch and bound:
+
+* candidate sets are Python-int bitmasks, so intersection is one AND;
+* each search node greedily colours its candidates in the complement
+  graph, and the colour numbers bound how large a clique through the
+  early vertices could still become;
+* any branch whose bound cannot beat the incumbent independent set is
+  pruned without exploring it.
+
+Standard library only, no network access, deterministic output.
 """
 
 import os
@@ -36,39 +45,69 @@ import sys
 sys.setrecursionlimit(10000)
 
 
+def _bits(mask):
+    """Yield the indices of the set bits of mask, lowest first."""
+    while mask:
+        lowest = mask & -mask
+        yield lowest.bit_length() - 1
+        mask ^= lowest
+
+
 def kernelise(n, adj):
     """Take every degree-0/1 vertex into the independent set.
 
-    Returns (taken, core_mask): how many vertices were taken, and the
-    bitmask of vertices still undecided.  Taking a leaf v (and removing
-    its only neighbour) is always safe for a maximum independent set.
+    adj[v] is the neighbour bitmask of v.  Returns (taken, core_mask):
+    the number of vertices taken greedily, and the bitmask of vertices
+    still undecided (the core).  Taking a leaf v together with removing
+    its only neighbour is always safe for a maximum independent set, so
+    the greedy choices never need to be revisited.
     """
-    deg = [adj[v].bit_count() for v in range(n)]
+    degree = [adj[v].bit_count() for v in range(n)]
     alive = (1 << n) - 1
     taken = 0
-    stack = [v for v in range(n) if deg[v] <= 1]
+    stack = [v for v in range(n) if degree[v] <= 1]
     while stack:
         v = stack.pop()
-        if not (alive >> v) & 1 or deg[v] > 1:
-            continue
+        if not (alive >> v) & 1 or degree[v] > 1:
+            continue  # already removed, or no longer low-degree
         taken += 1
         removed = (1 << v) | (adj[v] & alive)
         alive &= ~removed
-        # Every still-alive neighbour of a removed vertex loses a degree.
-        r = removed
-        while r:
-            lsb = r & -r
-            u = lsb.bit_length() - 1
-            r ^= lsb
-            nb = adj[u] & alive
-            while nb:
-                l2 = nb & -nb
-                w = l2.bit_length() - 1
-                nb ^= l2
-                deg[w] -= 1
-                if deg[w] <= 1:
+        # Each surviving neighbour of a removed vertex loses one degree
+        # and may itself become takeable.
+        for u in _bits(removed):
+            for w in _bits(adj[u] & alive):
+                degree[w] -= 1
+                if degree[w] <= 1:
                     stack.append(w)
     return taken, alive
+
+
+def _colour_sort(candidates, cadj):
+    """Greedily colour candidates in the complement graph.
+
+    Returns (verts, colours) with colours non-decreasing: verts[i] got
+    colour colours[i], and same-colour vertices are pairwise
+    non-adjacent in the complement, so a clique using only verts[0..i]
+    has at most colours[i] vertices.  That is the branch-and-bound
+    bound used by the search.
+    """
+    verts = []
+    colours = []
+    colour = 0
+    rest = candidates
+    while rest:
+        colour += 1
+        avail = rest
+        while avail:
+            lowest = avail & -avail
+            v = lowest.bit_length() - 1
+            verts.append(v)
+            colours.append(colour)
+            rest &= ~lowest
+            avail &= ~lowest
+            avail &= ~cadj[v]  # neighbours of v need a later colour
+    return verts, colours
 
 
 def max_independent_set(n, adj):
@@ -78,62 +117,48 @@ def max_independent_set(n, adj):
         return taken
 
     full = (1 << n) - 1
-    # Complement adjacency: a clique in the complement is an independent
-    # set in the original graph.
+    # Complement adjacency (excluding self): cliques here are exactly
+    # the independent sets of the original graph.
     cadj = [full & ~adj[v] & ~(1 << v) for v in range(n)]
-    best = [taken]
+    best = taken
 
     def expand(candidates, size):
-        # Greedy colouring of the candidates in the complement graph.
-        # verts[i] received colour colors[i]; colours are non-decreasing,
-        # so size + colors[i] bounds any clique using only verts[0..i].
-        verts = []
-        colors = []
-        colour = 0
-        rest = candidates
-        while rest:
-            colour += 1
-            avail = rest
-            while avail:
-                lsb = avail & -avail
-                v = lsb.bit_length() - 1
-                verts.append(v)
-                colors.append(colour)
-                rest &= ~lsb
-                avail &= ~lsb
-                avail &= ~cadj[v]  # same colour => non-adjacent in complement
+        nonlocal best
+        verts, colours = _colour_sort(candidates, cadj)
+        # Walk from the largest colour bound downwards; once the bound
+        # cannot beat the incumbent, no earlier vertex can either.
         for i in range(len(verts) - 1, -1, -1):
-            if size + colors[i] <= best[0]:
-                return  # no earlier vertex can beat the incumbent either
+            if size + colours[i] <= best:
+                return
             v = verts[i]
-            new_candidates = candidates & cadj[v]
-            if new_candidates:
-                expand(new_candidates, size + 1)
-            elif size + 1 > best[0]:
-                best[0] = size + 1
+            narrowed = candidates & cadj[v]
+            if narrowed:
+                expand(narrowed, size + 1)
+            elif size + 1 > best:
+                best = size + 1
             candidates &= ~(1 << v)
 
     expand(core, taken)
-    return best[0]
+    return best
 
 
 def solve_batch(data):
     """Solve one batch (bytes) and return the answer text."""
-    nums = list(map(int, data.split()))
-    if not nums:
+    numbers = list(map(int, data.split()))
+    if not numbers:
         return ""
     pos = 0
-    t = nums[pos]
+    graph_count = numbers[pos]
     pos += 1
     answers = []
-    for _ in range(t):
-        n = nums[pos]
-        m = nums[pos + 1]
+    for _ in range(graph_count):
+        n = numbers[pos]
+        m = numbers[pos + 1]
         pos += 2
         adj = [0] * n
         for _ in range(m):
-            u = nums[pos]
-            v = nums[pos + 1]
+            u = numbers[pos]
+            v = numbers[pos + 1]
             pos += 2
             if u != v:  # spec promises u != v; ignore a stray self-loop
                 adj[u] |= 1 << v
